@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<title>ヒヤリ・事故CSV → 評価表ジェネレーター</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;margin:18px}
+  h1{font-size:1.2rem}
+  textarea{width:100%;height:160px;font-family:monospace;margin-bottom:8px}
+  .row{display:flex;gap:8px;flex-wrap:wrap}
+  .box{border:1px solid #ddd;padding:10px;border-radius:6px;margin-top:8px;background:#fafafa}
+  table{border-collapse:collapse;width:100%;margin-top:8px}
+  th,td{border:1px solid #ccc;padding:6px;text-align:left}
+  .controls{margin-top:8px;margin-bottom:8px}
+  button{padding:8px 12px;border-radius:6px;border:1px solid #006;cursor:pointer;background:#0a84ff;color:white}
+  input[type=file]{display:inline-block}
+  .hint{color:#666;font-size:0.9rem}
+</style>
+<!-- PapaParse (CSV parser) -->
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+<!-- SheetJS (XLSX export) -->
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+<h1>ヒヤリ・事故 CSV → 評価表ジェネレーター</h1>
+<p class="hint">CSVをここにコピペするか、ファイルを選んでください。1行目はヘッダー（列名）であることを想定します。</p>
+
+<textarea id="csvInput" placeholder="ここにCSVを貼り付け..."></textarea>
+
+<div class="controls">
+  <input type="file" id="fileInput" accept=".csv,text/csv" />
+  <button id="parseBtn">解析して評価表を作成</button>
+  <button id="clearBtn" style="background:#888">クリア</button>
+</div>
+
+<div id="summaryArea" class="box" style="display:none">
+  <h3>評価表プレビュー</h3>
+  <div id="summaryStats"></div>
+  <div id="categoryTable"></div>
+  <div id="detailedTable"></div>
+  <div style="margin-top:8px">
+    <button id="exportXlsx">評価表をExcelでダウンロード</button>
+  </div>
+</div>
+
+<script>
+/*
+  シンプルなCSV→評価表ジェネレータ
+  - PapaParse でCSVを読み込む
+  - キーワードベースのカテゴリ判定（転倒・誤薬・誤嚥・転落・接触事故 etc.）
+  - ヒヤリ/事故の区分は '分類' 列または内容のキーワードで判定
+  - カウント集計、利用者別集計、場所別集計、原因要因の簡易分類
+  - Excel(.xlsx)でエクスポート（SheetJS）
+*/
+
+// キーワード辞書（必要に応じて追加）
+const categoryKeywords = {
+  "転倒": ["転倒","つまず","つまずき","転げ","転落","滑り","つまづ"],
+  "誤薬": ["誤薬","薬誤","薬が違","薬の間違い","薬の誤","飲み間違","薬誤薬"],
+  "誤嚥": ["誤嚥","むせ","咳き込み","嚥下","むせこみ"],
+  "転落": ["転落","ベッドから落","ベッド転落","手すり外れ"],
+  "転倒（段差）": ["段差","つまずき","敷居"],
+  "拘束・転位": ["拘束","転位","移乗失敗"],
+  "その他接触": ["接触","衝突","ぶつか"],
+  "転倒（夜間）": ["夜間","トイレ中","夜間帯"]
+};
+
+// 重度キーワード（事故に該当させる語）
+const seriousKeywords = ["骨折","入院","出血","救急","受診","死亡","救急搬送","大けが","脱臼"];
+
+// 探索的にヘッダー名を見つけるヘルパー
+function findHeader(headers, candidates){
+  for(const cand of candidates){
+    const idx = headers.findIndex(h => h && h.trim().toLowerCase() === cand.toLowerCase());
+    if(idx>=0) return idx;
+  }
+  // 部分一致
+  for(const cand of candidates){
+    const idx = headers.findIndex(h => h && h.toLowerCase().includes(cand.toLowerCase()));
+    if(idx>=0) return idx;
+  }
+  return -1;
+}
+
+function classifyRecord(rec, headers){
+  // 利用者名, 発生日, 分類, 発生場所, 内容, 原因, 対応
+  const hdrs = headers.map(h=>h||"");
+  const contentKeys = {
+    user: ["利用者名","利用者","名前","name"],
+    date: ["発生日","日付","発生日","date"],
+    klass: ["分類","区分","type","category"],
+    place: ["発生場所","場所","場所名","place"],
+    content: ["内容","詳細","事象","内容詳細","memo","description","記録"],
+    cause: ["原因","要因","cause"],
+    action: ["対応","対応内容","対応状況","対応策"]
+  };
+  const userIdx = findHeader(hdrs, contentKeys.user);
+  const dateIdx = findHeader(hdrs, contentKeys.date);
+  const klassIdx = findHeader(hdrs, contentKeys.klass);
+  const placeIdx = findHeader(hdrs, contentKeys.place);
+  const contentIdx = findHeader(hdrs, contentKeys.content);
+  const causeIdx = findHeader(hdrs, contentKeys.cause);
+  const actionIdx = findHeader(hdrs, contentKeys.action);
+
+  const record = {};
+  function safeGet(i){ return (i>=0 && i < rec.length ? (rec[i] || "") : ""); }
+  record.user = safeGet(userIdx) || safeGet(0) || "";
+  record.date = safeGet(dateIdx) || "";
+  record.klass = safeGet(klassIdx) || "";
+  record.place = safeGet(placeIdx) || "";
+  record.content = (safeGet(contentIdx) || safeGet(4) || "");
+  record.cause = safeGet(causeIdx) || "";
+  record.action = safeGet(actionIdx) || "";
+
+  // 自動カテゴリ判定（keywords）
+  const txt = (record.klass + " " + record.content + " " + record.cause + " " + record.action).toLowerCase();
+
+  // 初期
+  record.category = "その他";
+  for(const [cat, kws] of Object.entries(categoryKeywords)){
+    for(const kw of kws){
+      if(txt.includes(kw)){
+        record.category = cat;
+        break;
+      }
+    }
+    if(record.category !== "その他" && record.category !== "転倒（段差）") break;
+  }
+
+  // ヒヤリ or 事故判定
+  let severity = "ヒヤリ";
+  if((record.klass && /事故|事故報告|重大/.test(record.klass)) || seriousKeywords.some(k=>txt.includes(k))) severity = "事故";
+
+  // もし 'ヒヤリ' や 'near' など分類があれば尊重
+  if(/ヒヤリ|ヒヤリハット|near|near miss/i.test(record.klass)) severity = "ヒヤリ";
+  if(/事故|事例|重大|injury|injured/i.test(record.klass)) severity = "事故";
+
+  record.severity = severity;
+
+  // 簡易要因分類
+  const factor = [];
+  if(/夜|夜間|深夜/.test(txt)) factor.push("夜間");
+  if(/床|床面|濡れ|滑り/.test(txt)) factor.push("環境(床面)");
+  if(/認知|見当|意識|徘徊|忘れる/.test(txt)) factor.push("認知機能");
+  if(/職員|観察|見守り/.test(txt)) factor.push("人的要因(観察不足)");
+  if(factor.length===0) factor.push("要因不明");
+  record.factors = factor.join("，");
+
+  // 対策テンプレ（カテゴリ別）
+  const measures = [];
+  if(record.category.includes("転倒")) {
+    measures.push("歩行支援の見直し（歩行器・靴底確認）");
+    measures.push("床の段差/照明確認、夜間の巡視強化");
+  }
+  if(record.category.includes("誤薬")) {
+    measures.push("薬確認手順の再徹底（二重チェック）");
+    measures.push("服薬管理台帳の更新・ラベル明示");
+  }
+  if(record.category.includes("誤嚥")) {
+    measures.push("食形態の見直し、嚥下訓練の確認");
+    measures.push("食事介助の観察強化");
+  }
+  if(record.severity === "事故") measures.push("重大事例につき個別報告・対策会議の実施");
+  if(measures.length===0) measures.push("現地確認・担当者ヒアリングの実施");
+  record.suggested_measures = Array.from(new Set(measures)).join("；");
+
+  return record;
+}
+
+function aggregateRecords(records){
+  const stats = { total: records.length, incidents:0, nearmiss:0 };
+  const byCategory = {}; // category -> count
+  const byUser = {};
+  const byPlace = {};
+  const detailed = [];
+  for(const r of records){
+    if(r.severity==="事故") stats.incidents++;
+    else stats.nearmiss++;
+    byCategory[r.category] = (byCategory[r.category]||0)+1;
+    byUser[r.user] = (byUser[r.user]||0)+1;
+    byPlace[r.place || "不明"] = (byPlace[r.place || "不明"]||0)+1;
+    detailed.push(r);
+  }
+  return { stats, byCategory, byUser, byPlace, detailed };
+}
+
+function renderSummary(agg){
+  const s = agg.stats;
+  let html = `<p>合計レコード：<strong>${s.total}</strong> 件　／　事故：<strong>${s.incidents}</strong> 件　／　ヒヤリ：<strong>${s.nearmiss}</strong> 件</p>`;
+  html += "<h4>カテゴリ別件数</h4>";
+  html += "<table><thead><tr><th>カテゴリ</th><th>件数</th></tr></thead><tbody>";
+  for(const [k,v] of Object.entries(agg.byCategory)){
+    html += `<tr><td>${k}</td><td>${v}</td></tr>`;
+  }
+  html += "</tbody></table>";
+
+  html += "<h4>利用者別（上位20）</h4>";
+  html += "<table><thead><tr><th>利用者</th><th>件数</th></tr></thead><tbody>";
+  const users = Object.entries(agg.byUser).sort((a,b)=>b[1]-a[1]).slice(0,20);
+  for(const [u,c] of users){ html += `<tr><td>${u||"不明"}</td><td>${c}</td></tr>`; }
+  html += "</tbody></table>";
+
+  html += "<h4>発生場所別</h4>";
+  html += "<table><thead><tr><th>場所</th><th>件数</th></tr></thead><tbody>";
+  for(const [p,c] of Object.entries(agg.byPlace)){ html += `<tr><td>${p}</td><td>${c}</td></tr>`; }
+  html += "</tbody></table>";
+
+  return html;
+}
+
+function renderDetailed(agg){
+  let html = "<h4>詳細一覧</h4>";
+  html += "<table><thead><tr><th>利用者</th><th>発生日</th><th>重度</th><th>カテゴリ</th><th>発生場所</th><th>内容</th><th>要因</th><th>推奨対策</th></tr></thead><tbody>";
+  for(const r of agg.detailed){
+    html += `<tr>
+      <td>${escapeHtml(r.user)}</td>
+      <td>${escapeHtml(r.date)}</td>
+      <td>${escapeHtml(r.severity)}</td>
+      <td>${escapeHtml(r.category)}</td>
+      <td>${escapeHtml(r.place)}</td>
+      <td>${escapeHtml(r.content)}</td>
+      <td>${escapeHtml(r.factors)}</td>
+      <td>${escapeHtml(r.suggested_measures)}</td>
+    </tr>`;
+  }
+  html += "</tbody></table>";
+  return html;
+}
+
+function escapeHtml(s){ return (s||"").toString().replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;"); }
+
+document.getElementById("fileInput").addEventListener("change", e=>{
+  const f = e.target.files[0];
+  if(!f) return;
+  const reader = new FileReader();
+  reader.onload = function(ev){
+    document.getElementById("csvInput").value = ev.target.result;
+  };
+  reader.readAsText(f, 'utf-8');
+});
+
+document.getElementById("clearBtn").addEventListener("click", ()=>{
+  document.getElementById("csvInput").value = "";
+  document.getElementById("summaryArea").style.display = "none";
+});
+
+document.getElementById("parseBtn").addEventListener("click", ()=>{
+  const txt = document.getElementById("csvInput").value.trim();
+  if(!txt){ alert("CSV を貼り付けるか、ファイルを選択してください。"); return; }
+  // Parse CSV
+  Papa.parse(txt, {
+    header: true,
+    skipEmptyLines: true,
+    complete: function(results){
+      const data = results.data;
+      const headers = results.meta.fields || [];
+      // Convert each row array for classifier (we'll use array of values in header order)
+      const records = data.map(row => {
+        const arr = headers.map(h => row[h]);
+        return classifyRecord(arr, headers);
+      });
+      const agg = aggregateRecords(records);
+      document.getElementById("summaryStats").innerHTML = renderSummary(agg);
+      document.getElementById("detailedTable").innerHTML = renderDetailed(agg);
+      document.getElementById("summaryArea").style.display = "block";
+
+      // Store agg for export
+      window._lastAgg = agg;
+      window._lastHeaders = headers;
+    }
+  });
+});
+
+document.getElementById("exportXlsx").addEventListener("click", ()=>{
+  const agg = window._lastAgg;
+  if(!agg){ alert("まずCSVを解析してください。"); return; }
+  // ワークブック作成
+  const wb = XLSX.utils.book_new();
+
+  // シート1: サマリ統計
+  const summaryRows = [
+    ["合計レコード", agg.stats.total],
+    ["事故", agg.stats.incidents],
+    ["ヒヤリ", agg.stats.nearmiss]
+  ];
+  const summarySheet = XLSX.utils.aoa_to_sheet(summaryRows);
+  XLSX.utils.book_append_sheet(wb, summarySheet, "サマリ");
+
+  // シート2: カテゴリ別
+  const catRows = [["カテゴリ","件数"]];
+  for(const [k,v] of Object.entries(agg.byCategory)){ catRows.push([k,v]); }
+  const catSheet = XLSX.utils.aoa_to_sheet(catRows);
+  XLSX.utils.book_append_sheet(wb, catSheet, "カテゴリ別");
+
+  // シート3: 利用者別
+  const userRows = [["利用者","件数"]];
+  for(const [k,v] of Object.entries(agg.byUser)){ userRows.push([k,v]); }
+  const userSheet = XLSX.utils.aoa_to_sheet(userRows);
+  XLSX.utils.book_append_sheet(wb, userSheet, "利用者別");
+
+  // シート4: 場所別
+  const placeRows = [["場所","件数"]];
+  for(const [k,v] of Object.entries(agg.byPlace)){ placeRows.push([k,v]); }
+  const placeSheet = XLSX.utils.aoa_to_sheet(placeRows);
+  XLSX.utils.book_append_sheet(wb, placeSheet, "場所別");
+
+  // シート5: 詳細一覧
+  const detHeader = ["利用者","発生日","重度(事故/ヒヤリ)","カテゴリ","発生場所","内容","要因","推奨対策"];
+  const detRows = [detHeader];
+  for(const r of agg.detailed){
+    detRows.push([r.user,r.date,r.severity,r.category,r.place,r.content,r.factors,r.suggested_measures]);
+  }
+  const detSheet = XLSX.utils.aoa_to_sheet(detRows);
+  XLSX.utils.book_append_sheet(wb, detSheet, "詳細一覧");
+
+  // ダウンロード
+  const wbout = XLSX.write(wb, {bookType:'xlsx', type:'array'});
+  const blob = new Blob([wbout], {type:"application/octet-stream"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  const dt = new Date();
+  a.download = `evaluation_summary_${dt.getFullYear()}${(dt.getMonth()+1).toString().padStart(2,"0")}${dt.getDate().toString().padStart(2,"0")}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+});
+</script>
+</body>
+</html>
